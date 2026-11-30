@@ -26,7 +26,7 @@ import { HOSPITAL_DEPARTMENTS } from '../data/mockHospitalData';
 interface IncidentFormModalProps {
   isOpen: boolean;
   onClose: () => void;
-  onSubmit: (incident: Omit<IncidentReport, 'id' | 'trackingCode' | 'createdAt' | 'updatedAt' | 'timeline'>) => IncidentReport;
+ onSubmit: (incident: Omit<IncidentReport, 'id' | 'trackingCode' | 'createdAt' | 'updatedAt' | 'timeline'>) => Promise<IncidentReport>;
   onUpdate?: (id: string, updates: Partial<IncidentReport>) => IncidentReport | null;
   onViewSubmittedIncident?: (incident: IncidentReport) => void;
   editingIncident?: IncidentReport | null;
@@ -142,7 +142,7 @@ export const IncidentFormModal: React.FC<IncidentFormModalProps> = ({
 
   if (!isOpen) return null;
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!title.trim() || !description.trim()) {
       return;
@@ -203,8 +203,17 @@ export const IncidentFormModal: React.FC<IncidentFormModalProps> = ({
       priority: severity === 'NC3' ? 'URGENT' : severity === 'NC2' ? 'HIGH' : severity === 'NC1' ? 'NORMAL' : 'LOW',
     };
 
-    const res = onSubmit(payload);
-    setSubmittedResult(res);
+  try {
+  const res = await onSubmit(payload);
+  setSubmittedResult(res);
+} catch (error) {
+  console.error('Lỗi gửi báo cáo sự cố:', error);
+  window.alert(
+    error instanceof Error
+      ? error.message
+      : 'Không gửi được báo cáo. Vui lòng thử lại.'
+  );
+}
   };
 
   const handleCopyTrackingCode = () => {

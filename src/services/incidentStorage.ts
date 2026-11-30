@@ -103,61 +103,46 @@ const notifyLocalListeners = (event: RealtimeSyncEvent) => {
     // ignore
   }
 };
-
-const DEV_REMOTE_ORIGIN = 'https://ais-dev-k6v6qpwl2nywlip64n43qs-505568339029.asia-southeast1.run.app';
-const PRE_REMOTE_ORIGIN = 'https://ais-pre-k6v6qpwl2nywlip64n43qs-505568339029.asia-southeast1.run.app';
-
 const pushStateToServer = async (partialState: Record<string, unknown>) => {
   const payload = JSON.stringify(partialState);
+
   try {
-    await fetch('/api/state', {
+    const res = await fetch('/api/state', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: payload,
     });
-  } catch {
-    // Offline fallback handled gracefully via localStorage
-  }
 
-  // Dual-push tới container đối ứng để đồng bộ ngay lập tức
-  const companionUrls = [DEV_REMOTE_ORIGIN, PRE_REMOTE_ORIGIN];
-  for (const compUrl of companionUrls) {
-    if (typeof window !== 'undefined' && window.location.origin === compUrl) continue;
-    fetch(`${compUrl}/api/state`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      mode: 'cors',
-      body: payload,
-    }).catch(() => {});
+    if (!res.ok) {
+      throw new Error(`Lỗi đồng bộ dữ liệu: ${res.status}`);
+    }
+  } catch (error) {
+    console.error('Không thể đồng bộ dữ liệu lên máy chủ:', error);
   }
 };
 
-const pushIncidentToServer = async (incident: IncidentReport, notification?: NotificationItem) => {
+const pushIncidentToServer = async (
+  incident: IncidentReport,
+  notification?: NotificationItem
+): Promise<void> => {
   const payload = JSON.stringify({ incident, notification });
-  try {
-    await fetch('/api/incidents', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: payload,
-    });
-  } catch {
-    // Offline fallback handled gracefully via localStorage
+
+  const res = await fetch('/api/incidents', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: payload,
+  });
+
+  if (!res.ok) {
+    throw new Error(`Lỗi gửi báo cáo: HTTP ${res.status}`);
   }
 
-  // Dual-push tới cả 2 container ais-dev và ais-pre:
-  // Giúp điện thoại quét mã QR ở bất kỳ link nào thì máy tính Quản trị vẫn nhận ngay trong 0.2 giây!
-  const companionUrls = [DEV_REMOTE_ORIGIN, PRE_REMOTE_ORIGIN];
-  for (const compUrl of companionUrls) {
-    if (typeof window !== 'undefined' && window.location.origin === compUrl) continue;
-    fetch(`${compUrl}/api/incidents`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      mode: 'cors',
-      body: payload,
-    }).catch(() => {});
+  const data = await res.json();
+
+  if (data.success !== true) {
+    throw new Error('Máy chủ chưa xác nhận lưu báo cáo.');
   }
 };
-
 export const sortIncidentsNewestFirst = (incidents: IncidentReport[]): IncidentReport[] => {
   return [...incidents].sort((a, b) => {
     const timeA = new Date(a.createdAt || a.incidentTime || 0).getTime();
@@ -524,11 +509,11 @@ export const saveGoogleFormConfig = (cfg: StorageGoogleFormConfig, skipServerPus
 /**
  * Tạo mới sự cố với mã số không trùng lặp và đẩy tức thì lên Server + các màn hình đang mở
  */
-export const createIncident = (
+export const createIncident = async (
   payload: Omit<IncidentReport, 'id' | 'trackingCode' | 'createdAt' | 'updatedAt' | 'timeline'>,
   actorName: string,
   actorRoleTitle: string
-): IncidentReport => {
+): Promise<IncidentReport> => {
   const all = getStoredIncidents();
   const year = new Date().getFullYear();
 
@@ -611,7 +596,7 @@ export const createIncident = (
     department: newIncident.department,
     timestamp: now,
   });
-  pushIncidentToServer(newIncident, newNote);
+  await pushIncidentToServer(newIncident, newNote);
 
   return newIncident;
 };
@@ -1176,15 +1161,16 @@ export const subscribeToRealtimeUpdates = (
   document.addEventListener('visibilitychange', handleVisibility);
   window.addEventListener('focus', handleVisibility);
 
-  // 6. Polling nhẹ mỗi 4 giây để đảm bảo 100% không bỏ sót ngay cả qua mạng di động/proxy
+
+// 6. Polling mỗi 4 giây, đồng bộ có xác thực Firebase
   const pollTimer = setInterval(async () => {
     try {
-      const res = await fetch('/api/state');
-      if (res.ok) {
-        const serverState = await res.json();
-        if (applyServerStateToLocal(serverState)) {
-          onDataUpdated({ type: 'POLL_SYNC', timestamp: new Date().toISOString() });
-        }
+      const updated = await syncWithCentralServer();
+      if (updated) {
+        onDataUpdated({
+          type: 'POLL_SYNC',
+          timestamp: new Date().toISOString(),
+        });
       }
     } catch {
       // ignore
@@ -1192,7 +1178,6 @@ export const subscribeToRealtimeUpdates = (
   }, 4000);
 
   return () => {
-    eventSource?.close();
     broadcastChannel?.removeEventListener('message', handleBroadcast);
     window.removeEventListener('storage', handleStorage);
     document.removeEventListener('visibilitychange', handleVisibility);

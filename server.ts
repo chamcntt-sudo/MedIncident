@@ -1,4 +1,4 @@
-import 'dotenv/config';
+﻿import 'dotenv/config';
 import {
   applicationDefault,
   cert,
@@ -59,8 +59,8 @@ const INITIAL_NOTIFICATIONS: NotificationItem[] = [
   {
     id: 'note-1791769810150-873',
     incidentId: 'SCI-2026-0044',
-    title: 'Báo cáo sự cố mới (NC2)',
-    message: 'Khoa Nội - Nhi: trượt chân cầu thang',
+    title: 'BÃ¡o cÃ¡o sá»± cá»‘ má»›i (NC2)',
+    message: 'Khoa Ná»™i - Nhi: trÆ°á»£t chÃ¢n cáº§u thang',
     severity: 'NC2',
     createdAt: '2026-10-12T01:50:10.151Z',
     read: false,
@@ -113,7 +113,7 @@ function loadDatabase(): CentralDatabaseState {
       };
     }
   } catch (err) {
-    console.error('Lỗi đọc file cơ sở dữ liệu trung tâm:', err);
+    console.error('Lá»—i Ä‘á»c file cÆ¡ sá»Ÿ dá»¯ liá»‡u trung tÃ¢m:', err);
   }
   const initial = getDefaultState();
   saveDatabase(initial);
@@ -125,7 +125,7 @@ function saveDatabase(state: CentralDatabaseState): void {
     state.updatedAt = new Date().toISOString();
     fs.writeFileSync(DB_FILE_PATH, JSON.stringify(state, null, 2), 'utf-8');
   } catch (err) {
-    console.error('Lỗi lưu file cơ sở dữ liệu trung tâm:', err);
+    console.error('Lá»—i lÆ°u file cÆ¡ sá»Ÿ dá»¯ liá»‡u trung tÃ¢m:', err);
   }
 }
 
@@ -157,13 +157,13 @@ function sortIncidentsNewestFirst(incidents: IncidentReport[]): IncidentReport[]
   });
 }
 
-// Khởi tạo Firebase Admin SDK
+// Khá»Ÿi táº¡o Firebase Admin SDK
 const serviceAccountPath = process.env.FIREBASE_SERVICE_ACCOUNT_PATH;
 const projectId = process.env.FIREBASE_PROJECT_ID;
 const databaseId = process.env.FIRESTORE_DATABASE_ID;
 
 if (!projectId || !databaseId) {
-  throw new Error('Thiếu FIREBASE_PROJECT_ID hoặc FIRESTORE_DATABASE_ID');
+  throw new Error('Thiáº¿u FIREBASE_PROJECT_ID hoáº·c FIRESTORE_DATABASE_ID');
 }
 
 const firebaseAdminApp =
@@ -177,7 +177,7 @@ const firebaseAdminApp =
       });
 
 const adminFirestore = getFirestore(firebaseAdminApp, databaseId);
-// Xác thực Firebase ID Token và kiểm tra quyền người dùng
+// XÃ¡c thá»±c Firebase ID Token vÃ  kiá»ƒm tra quyá»n ngÆ°á»i dÃ¹ng
 async function verifyUser(req: express.Request) {
   const authHeader = req.headers.authorization;
 
@@ -186,7 +186,7 @@ async function verifyUser(req: express.Request) {
   }
 
   const idToken = authHeader.substring(7);
- 
+
   const decodedToken = await getAuth(firebaseAdminApp).verifyIdToken(idToken);
 
   const userDoc = await adminFirestore
@@ -237,83 +237,39 @@ async function startServer() {
   });
 
   app.use(express.json({ limit: '10mb' }));
+  // API thá»‘ng kÃª dá»¯ liá»‡u - chá»‰ ADMIN Ä‘Æ°á»£c truy cáº­p
+  app.get('/api/admin/stats', async (req, res) => {
+    try {
+      await requireAdmin(req);
 
-  const DEV_REMOTE_URL = 'https://ais-dev-k6v6qpwl2nywlip64n43qs-505568339029.asia-southeast1.run.app';
-  const PRE_REMOTE_URL = 'https://ais-pre-k6v6qpwl2nywlip64n43qs-505568339029.asia-southeast1.run.app';
-
-  // Chuyển tiếp ngay lập tức sự cố tới máy chủ đồng hành (ais-dev <-> ais-pre)
-  const relayIncidentToCompanion = (incident: IncidentReport, notification?: NotificationItem) => {
-    const targets = [DEV_REMOTE_URL, PRE_REMOTE_URL];
-    for (const target of targets) {
-      fetch(`${target}/api/incidents`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ incident, notification, isRelayed: true }),
-      }).catch(() => {
-        // bỏ qua lỗi nếu máy chủ đích tạm thời offline
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        success: true,
+        incidentCount: Array.isArray(dbState.incidents)
+          ? dbState.incidents.length
+          : 0,
+        notificationCount: Array.isArray(dbState.notifications)
+          ? dbState.notifications.length
+          : 0,
+        updatedAt: dbState.updatedAt,
+      });
+    } catch {
+      res.status(403).json({
+        success: false,
+        error: 'Báº¡n khÃ´ng cÃ³ quyá»n truy cáº­p thá»‘ng kÃª',
       });
     }
-  };
+  });
 
-  // Đồng bộ định kỳ 5 giây 1 lần giữa các container (ais-dev và ais-pre)
-  let isCompanionSyncing = false;
-  const syncWithRemoteContainers = async () => {
-    if (isCompanionSyncing) return;
-    isCompanionSyncing = true;
-    try {
-      const targets = [PRE_REMOTE_URL, DEV_REMOTE_URL];
-      for (const target of targets) {
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 3500);
-        const res = await fetch(`${target}/api/state?_t=${Date.now()}`, {
-          signal: controller.signal,
-        }).catch(() => null);
-        clearTimeout(timeoutId);
-
-        if (res && res.ok) {
-          const remoteState = (await res.json()) as Partial<CentralDatabaseState>;
-          if (remoteState.incidents && Array.isArray(remoteState.incidents)) {
-            let changed = false;
-            const incMap = new Map<string, IncidentReport>();
-            for (const inc of dbState.incidents) {
-              if (!LEGACY_DEMO_INCIDENT_IDS.has(inc.id)) {
-                incMap.set(inc.id, inc);
-              }
-            }
-            for (const inc of remoteState.incidents) {
-              if (!inc || !inc.id || LEGACY_DEMO_INCIDENT_IDS.has(inc.id)) continue;
-              const ex = incMap.get(inc.id);
-              if (!ex) {
-                incMap.set(inc.id, inc);
-                changed = true;
-              } else {
-                const exTime = new Date(ex.updatedAt || ex.createdAt || 0).getTime();
-                const incTime = new Date(inc.updatedAt || inc.createdAt || 0).getTime();
-                if (incTime > exTime) {
-                  incMap.set(inc.id, inc);
-                  changed = true;
-                }
-              }
-            }
-            if (changed) {
-              dbState.incidents = sortIncidentsNewestFirst(Array.from(incMap.values()));
-              saveDatabase(dbState);
-              broadcastState('STATE_UPDATED');
-            }
-          }
-        }
-      }
-    } catch {
-      // ignore
-    } finally {
-      isCompanionSyncing = false;
-    }
-  };
-
-  setInterval(syncWithRemoteContainers, 5000);
 
   // 1. SSE Real-Time Stream
-  app.get('/api/stream', (req, res) => {
+  app.get('/api/stream', async (req, res) => {
+  try {
+    await verifyUser(req);
+  } catch {
+    res.status(401).json({ error: 'Báº¡n cáº§n Ä‘Äƒng nháº­p Ä‘á»ƒ truy cáº­p dá»¯ liá»‡u' });
+    return;
+  }
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
@@ -345,7 +301,13 @@ async function startServer() {
   });
 
   // 2. Get full central state
-  app.get('/api/state', (_req, res) => {
+  app.get('/api/state', async (req, res) => {
+  try {
+    await verifyUser(req);
+  } catch {
+    res.status(401).json({ error: 'Báº¡n cáº§n Ä‘Äƒng nháº­p Ä‘á»ƒ truy cáº­p dá»¯ liá»‡u' });
+    return;
+  }
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
     res.setHeader('Pragma', 'no-cache');
     res.setHeader('Expires', '0');
@@ -466,7 +428,7 @@ async function startServer() {
       notification?: NotificationItem;
     };
     if (!incident || !incident.id) {
-      res.status(400).json({ error: 'Thiếu dữ liệu sự cố' });
+      res.status(400).json({ error: 'Thiáº¿u dá»¯ liá»‡u sá»± cá»‘' });
       return;
     }
 
@@ -494,9 +456,6 @@ async function startServer() {
       department: incident.department,
     });
 
-    if (!req.body.isRelayed) {
-      relayIncidentToCompanion(incident, notification);
-    }
 
     res.json({ success: true, incident, state: dbState });
   });

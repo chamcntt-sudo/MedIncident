@@ -385,7 +385,7 @@ const handleLogin = async () => {
   };
 
   // Actions
-  const handleCreateIncident = (
+  const handleCreateIncident = async (
     payload: Omit<IncidentReport, 'id' | 'trackingCode' | 'createdAt' | 'updatedAt' | 'timeline'>
   ) => {
     const actorName =
@@ -401,7 +401,7 @@ const handleLogin = async () => {
        : (currentRole === 'MANAGER' || currentRole === 'ADMIN')
         ? hospitalInfo.qualityUnitName
         : 'Bệnh nhân/Người nhà';
-    const newInc = createIncident(payload, actorName, actorRole);
+    const newInc = await createIncident(payload, actorName, actorRole);
 
     // Tự động gỡ các bộ lọc đang ẩn báo cáo mới để hiển thị ngay lập tức ở dòng #1
     setSearchQuery('');

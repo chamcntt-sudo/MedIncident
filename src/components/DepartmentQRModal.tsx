@@ -27,7 +27,7 @@ interface DepartmentQRModalProps {
   hospitalInfo?: HospitalInfo;
 }
 
-const PUBLIC_SHARED_URL = 'https://ais-pre-k6v6qpwl2nywlip64n43qs-505568339029.asia-southeast1.run.app';
+const PUBLIC_SHARED_URL = 'https://sucoykhoaydcthg.onrender.com';
 const LIVE_DEV_URL = 'https://ais-dev-k6v6qpwl2nywlip64n43qs-505568339029.asia-southeast1.run.app';
 
 export const DepartmentQRModal: React.FC<DepartmentQRModalProps> = ({
