@@ -66,10 +66,16 @@ export const AnalyticsCharts: React.FC<AnalyticsChartsProps> = ({
   const [pieStyle, setPieStyle] = useState<'PIE' | 'DONUT'>('PIE');
 
   // Lọc dữ liệu theo khoa phòng nếu chọn
-  const filteredIncidents =
-    selectedDeptFilter === 'ALL'
-      ? incidents
-      : incidents.filter((i) => i.department === selectedDeptFilter);
+  const activeIncidents = incidents.filter(
+  (i) => i.status !== 'CANCELLED'
+);
+
+const filteredIncidents =
+  selectedDeptFilter === 'ALL'
+    ? activeIncidents
+    : activeIncidents.filter(
+        (i) => i.department === selectedDeptFilter
+      );
 
   const total = filteredIncidents.length;
 
@@ -101,7 +107,7 @@ export const AnalyticsCharts: React.FC<AnalyticsChartsProps> = ({
   departments.forEach((d) => {
     departmentMap[d.name] = { name: d.name, code: d.code, count: 0, severeCount: 0 };
   });
-  incidents.forEach((inc) => {
+  activeIncidents.forEach((inc) => {
     if (!departmentMap[inc.department]) {
       departmentMap[inc.department] = {
         name: inc.department,
@@ -280,7 +286,7 @@ export const AnalyticsCharts: React.FC<AnalyticsChartsProps> = ({
               onChange={(e) => setSelectedDeptFilter(e.target.value)}
               className="bg-transparent font-semibold text-slate-800 outline-none cursor-pointer max-w-[180px] truncate"
             >
-              <option value="ALL">Toàn viện ({incidents.length} sự cố)</option>
+              <option value="ALL">Toàn viện ({activeIncidents.length} sự cố)</option>
               {departments.map((d) => (
                 <option key={d.id} value={d.name}>
                   {d.name}
