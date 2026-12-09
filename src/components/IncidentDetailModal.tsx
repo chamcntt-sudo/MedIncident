@@ -217,7 +217,7 @@ export const IncidentDetailModal: React.FC<IncidentDetailModalProps> = ({
           </div>
 
           <div className="flex items-center gap-2">
-            {(userRole === 'MANAGER' || userRole === 'STAFF') && onEditIncident && (
+            {(userRole === 'ADMIN' || userRole === 'MANAGER' || userRole === 'STAFF') && onEditIncident && (
               <button
                 onClick={() => onEditIncident(incident)}
                 className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-teal-700 hover:bg-teal-600 text-white text-xs font-semibold border border-teal-600 transition-colors cursor-pointer"
@@ -227,7 +227,7 @@ export const IncidentDetailModal: React.FC<IncidentDetailModalProps> = ({
                 <span>Sửa sự cố</span>
               </button>
             )}
-            {(userRole === 'MANAGER' || userRole === 'STAFF') && incident.status !== 'CANCELLED' && onRequestCancelIncident && (
+            {(userRole === 'ADMIN' || userRole === 'MANAGER' || userRole === 'STAFF') && incident.status !== 'CANCELLED' && onRequestCancelIncident && (
               <button
                 onClick={() => onRequestCancelIncident(incident)}
                 className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-900/80 hover:bg-rose-700 text-rose-100 text-xs font-semibold border border-rose-700 transition-colors cursor-pointer"

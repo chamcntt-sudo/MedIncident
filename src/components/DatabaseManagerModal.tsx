@@ -186,13 +186,8 @@ export const DatabaseManagerModal: React.FC<DatabaseManagerModalProps> = ({
                   Tải lại bộ sự cố chuẩn từ các khoa Cấp cứu, ICU, Sản, Nhi, Gây mê hồi sức...
                 </p>
               </div>
-              <button
-                onClick={handleResetData}
-                className="flex items-center gap-1.5 px-3 py-2 bg-rose-50 hover:bg-rose-100 text-rose-700 rounded-lg font-semibold border border-rose-200 transition-colors shrink-0"
-              >
-                <RotateCcw className="w-4 h-4" />
-                <span>Nạp dữ liệu mẫu</span>
-              </button>
+             
+             
             </div>
           </div>
 

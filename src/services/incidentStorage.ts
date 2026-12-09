@@ -1,9 +1,6 @@
 /**
- * Central Database & Real-Time Synchronization Service (Hệ thống Quản lý & Đồng bộ Dữ liệu Thời gian thực)
- * Đồng bộ tức thì (< 0.5 giây) qua 3 tầng:
- * 1. In-memory & LocalStorage (0ms trên thiết bị hiện tại)
- * 2. BroadcastChannel & Storage Event (0ms giữa các tab trình duyệt)
- * 3. Server-Sent Events (SSE /api/stream) & REST API (/api/state, /api/incidents) giữa điện thoại quét QR và máy tính Quản trị
+ * Central Database & Real-Time Synchronization Service
+ * Firestore là nguồn dữ liệu trung tâm; LocalStorage chỉ là bộ nhớ đệm trên thiết bị.
  */
 
 import {
@@ -17,12 +14,12 @@ import {
   AuditLogEntry,
 } from '../types/incident';
 import {
-  INITIAL_INCIDENTS,
   HOSPITAL_DEPARTMENTS,
   DEFAULT_HOSPITAL_INFO,
   DEFAULT_QUALITY_ASSESSMENT,
 } from '../data/mockHospitalData';
 import { getFirebaseIdToken } from './firebaseAuth';
+
 const STORAGE_KEY = 'med_incident_records_v4_live';
 const NOTIFICATIONS_KEY = 'med_incident_notifications_v4_live';
 const GOOGLE_FORM_CONFIG_KEY = 'med_incident_gf_config_v4_live';
@@ -40,39 +37,6 @@ const LEGACY_DEMO_INCIDENT_IDS = new Set([
   'SCI-2026-0043',
 ]);
 
-// Xóa triệt để toàn bộ bộ nhớ đệm cũ (v1, v2, v3) trên trình duyệt điện thoại/Zalo để không bao giờ hiển thị lại dữ liệu mẫu ban đầu
-const purgeLegacyLocalStorage = () => {
-  if (typeof window === 'undefined' || !window.localStorage) return;
-  try {
-    const legacyKeys = [
-      'med_incident_records',
-      'med_incident_records_v1',
-      'med_incident_records_v2',
-      'med_incident_records_v3',
-      'med_incident_notifications',
-      'med_incident_notifications_v1',
-      'med_incident_notifications_v2',
-      'med_incident_notifications_v3',
-      'med_incident_gf_config_v1',
-      'med_incident_gf_config_v2',
-      'med_incident_hospital_info',
-      'med_incident_hospital_info_v1',
-      'med_incident_hospital_info_v2',
-      'med_incident_hospital_info_v3',
-      'med_incident_departments',
-      'med_incident_departments_v1',
-      'med_incident_departments_v2',
-      'med_incident_departments_v3',
-    ];
-    for (const key of legacyKeys) {
-      localStorage.removeItem(key);
-    }
-  } catch {
-    // ignore
-  }
-};
-purgeLegacyLocalStorage();
-
 export interface StorageGoogleFormConfig {
   formId: string;
   formUrl: string;
@@ -89,7 +53,6 @@ export interface RealtimeSyncEvent {
   timestamp: string;
 }
 
-// BroadcastChannel for instant cross-tab sync within the same browser
 const broadcastChannel =
   typeof window !== 'undefined' && 'BroadcastChannel' in window
     ? new BroadcastChannel('med_incident_realtime_v2')
@@ -98,26 +61,48 @@ const broadcastChannel =
 const notifyLocalListeners = (event: RealtimeSyncEvent) => {
   try {
     broadcastChannel?.postMessage(event);
-    window.dispatchEvent(new CustomEvent('med-incident-sync', { detail: event }));
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('med-incident-sync', { detail: event }));
+    }
   } catch {
-    // ignore
+    // Không ảnh hưởng thao tác lưu dữ liệu chính.
   }
 };
-const pushStateToServer = async (partialState: Record<string, unknown>) => {
-  const payload = JSON.stringify(partialState);
 
+const isBrowser = typeof window !== 'undefined' && typeof localStorage !== 'undefined';
+
+const getDefaultFormConfig = (): StorageGoogleFormConfig => ({
+  formId: '1FAIpQLSeDUZJEuDw6oQeqxkHe5Yz34_P1pv4oef21u59rtKmkSwppXA',
+  formUrl:
+    'https://docs.google.com/forms/d/e/1FAIpQLSeDUZJEuDw6oQeqxkHe5Yz34_P1pv4oef21u59rtKmkSwppXA/viewform?usp=header',
+  syncCount: 0,
+  autoSyncEnabled: true,
+});
+
+const getTokenHeaders = async (): Promise<Record<string, string>> => {
+  const token = await getFirebaseIdToken();
+  if (!token) throw new Error('Bạn cần đăng nhập để thực hiện thao tác này.');
+  return {
+    'Content-Type': 'application/json',
+    Authorization: `Bearer ${token}`,
+  };
+};
+
+const pushStateToServer = async (partialState: Record<string, unknown>): Promise<void> => {
+  if (!Object.keys(partialState).length) return;
   try {
-    const res = await fetch('/api/state', {
+    const headers = await getTokenHeaders();
+    const response = await fetch('/api/state', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: payload,
+      headers,
+      body: JSON.stringify(partialState),
     });
-
-    if (!res.ok) {
-      throw new Error(`Lỗi đồng bộ dữ liệu: ${res.status}`);
+    const data = await response.json().catch(() => null);
+    if (!response.ok || data?.success !== true) {
+      throw new Error(data?.error || `HTTP ${response.status}`);
     }
   } catch (error) {
-    console.error('Không thể đồng bộ dữ liệu lên máy chủ:', error);
+    console.error('Không thể đồng bộ cấu hình lên Firestore:', error);
   }
 };
 
@@ -125,43 +110,52 @@ const pushIncidentToServer = async (
   incident: IncidentReport,
   notification?: NotificationItem
 ): Promise<void> => {
-  const payload = JSON.stringify({ incident, notification });
-
-  const res = await fetch('/api/incidents', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: payload,
-  });
-
-  if (!res.ok) {
-    throw new Error(`Lỗi gửi báo cáo: HTTP ${res.status}`);
+  let token: string | null = null;
+  try {
+    token = await getFirebaseIdToken();
+  } catch {
+    token = null;
   }
 
-  const data = await res.json();
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (token) headers.Authorization = `Bearer ${token}`;
 
-  if (data.success !== true) {
-    throw new Error('Máy chủ chưa xác nhận lưu báo cáo.');
+  const response = await fetch('/api/incidents', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ incident, notification }),
+  });
+  const data = await response.json().catch(() => null);
+  if (!response.ok || data?.success !== true) {
+    throw new Error(data?.error || `Không lưu được sự cố lên máy chủ (HTTP ${response.status}).`);
   }
 };
-export const sortIncidentsNewestFirst = (incidents: IncidentReport[]): IncidentReport[] => {
-  return [...incidents].sort((a, b) => {
+
+const pushIncidentInBackground = (incident: IncidentReport, notification?: NotificationItem) => {
+  void pushIncidentToServer(incident, notification).catch((error) => {
+    console.error('Lỗi đồng bộ sự cố lên Firestore:', error);
+  });
+};
+
+export const sortIncidentsNewestFirst = (incidents: IncidentReport[]): IncidentReport[] =>
+  [...incidents].sort((a, b) => {
     const timeA = new Date(a.createdAt || a.incidentTime || 0).getTime();
     const timeB = new Date(b.createdAt || b.incidentTime || 0).getTime();
     return timeB - timeA;
   });
-};
 
 export const getMySubmittedIncidentIds = (): string[] => {
+  if (!isBrowser) return [];
   try {
     const raw = localStorage.getItem(MY_SUBMITTED_IDS_KEY);
-    if (!raw) return [];
-    return JSON.parse(raw);
+    return raw ? JSON.parse(raw) : [];
   } catch {
     return [];
   }
 };
 
 export const addMySubmittedIncidentId = (id: string): void => {
+  if (!isBrowser) return;
   try {
     const current = getMySubmittedIncidentIds();
     if (!current.includes(id)) {
@@ -173,6 +167,7 @@ export const addMySubmittedIncidentId = (id: string): void => {
 };
 
 export const getHospitalInfo = (): HospitalInfo => {
+  if (!isBrowser) return DEFAULT_HOSPITAL_INFO;
   try {
     const raw = localStorage.getItem(HOSPITAL_INFO_KEY);
     if (!raw) {
@@ -180,25 +175,26 @@ export const getHospitalInfo = (): HospitalInfo => {
       return DEFAULT_HOSPITAL_INFO;
     }
     return { ...DEFAULT_HOSPITAL_INFO, ...JSON.parse(raw) };
-  } catch (err) {
-    console.error('Lỗi đọc thông tin bệnh viện:', err);
+  } catch (error) {
+    console.error('Lỗi đọc thông tin bệnh viện:', error);
     return DEFAULT_HOSPITAL_INFO;
   }
 };
 
 export const saveHospitalInfo = (info: HospitalInfo, skipServerPush = false): void => {
   try {
-    localStorage.setItem(HOSPITAL_INFO_KEY, JSON.stringify(info));
+    if (isBrowser) localStorage.setItem(HOSPITAL_INFO_KEY, JSON.stringify(info));
     if (!skipServerPush) {
       notifyLocalListeners({ type: 'HOSPITAL_INFO_UPDATED', timestamp: new Date().toISOString() });
-      pushStateToServer({ hospitalInfo: info });
+      void pushStateToServer({ hospitalInfo: info });
     }
-  } catch (err) {
-    console.error('Lỗi lưu thông tin bệnh viện:', err);
+  } catch (error) {
+    console.error('Lỗi lưu thông tin bệnh viện:', error);
   }
 };
 
 export const getStoredQualityAssessment = (): QualityAssessmentState => {
+  if (!isBrowser) return DEFAULT_QUALITY_ASSESSMENT;
   try {
     const raw = localStorage.getItem(QUALITY_ASSESSMENT_KEY);
     if (!raw) {
@@ -206,8 +202,8 @@ export const getStoredQualityAssessment = (): QualityAssessmentState => {
       return DEFAULT_QUALITY_ASSESSMENT;
     }
     return { ...DEFAULT_QUALITY_ASSESSMENT, ...JSON.parse(raw) };
-  } catch (err) {
-    console.error('Lỗi đọc bảng tự đánh giá chất lượng:', err);
+  } catch (error) {
+    console.error('Lỗi đọc bảng tự đánh giá chất lượng:', error);
     return DEFAULT_QUALITY_ASSESSMENT;
   }
 };
@@ -217,103 +213,60 @@ export const saveQualityAssessment = (
   skipServerPush = false
 ): void => {
   try {
-    localStorage.setItem(QUALITY_ASSESSMENT_KEY, JSON.stringify(assessment));
+    if (isBrowser) localStorage.setItem(QUALITY_ASSESSMENT_KEY, JSON.stringify(assessment));
     if (!skipServerPush) {
       notifyLocalListeners({ type: 'QUALITY_ASSESSMENT_UPDATED', timestamp: new Date().toISOString() });
-      pushStateToServer({ qualityAssessment: assessment });
+      void pushStateToServer({ qualityAssessment: assessment });
     }
-  } catch (err) {
-    console.error('Lỗi lưu bảng tự đánh giá chất lượng:', err);
+  } catch (error) {
+    console.error('Lỗi lưu bảng tự đánh giá chất lượng:', error);
   }
 };
 
-/**
- * Tạo đường dẫn chia sẻ có nhúng thông tin Bệnh viện & Giám đốc đã chỉnh sửa
- * để khi mở trên thiết bị/trình duyệt khác sẽ tự động đồng bộ theo dữ liệu mới nhất.
- */
 export const buildShareUrlWithHospitalInfo = (
   baseUrl: string,
   targetMode: 'ALL' | 'STAFF' | 'PATIENT',
   deptObj: HospitalDepartment | undefined,
-  hospitalInfo: HospitalInfo
+  _hospitalInfo: HospitalInfo
 ): string => {
   try {
     const url = new URL(baseUrl);
-    // Tự động mở ngay màn hình nhập báo cáo sự cố khi quét mã QR
     url.searchParams.set('action', 'report');
-
     if (targetMode !== 'ALL') {
       url.searchParams.set('role', targetMode);
-      if (deptObj?.code) {
-        url.searchParams.set('dept', deptObj.code);
-      }
+      if (deptObj?.code) url.searchParams.set('dept', deptObj.code);
     }
-
     return url.toString();
   } catch {
     return baseUrl;
   }
 };
 
-/**
- * Đọc và cập nhật thông tin Bệnh viện / Giám đốc từ URL khi người dùng mở link được chia sẻ
- */
 export const syncHospitalInfoFromUrlParams = (search: string): HospitalInfo => {
   const current = getHospitalInfo();
   try {
     const params = new URLSearchParams(search);
     const updated: HospitalInfo = { ...current };
-    let hasChanges = false;
-
-    const dir = params.get('dir');
-    if (dir && dir.trim() && dir.trim() !== current.directorName) {
-      updated.directorName = dir.trim();
-      hasChanges = true;
+    const fields: Array<[string, keyof HospitalInfo]> = [
+      ['dir', 'directorName'],
+      ['hn', 'name'],
+      ['prov', 'province'],
+      ['gov', 'governingBody'],
+      ['qu', 'qualityUnitName'],
+      ['qh', 'qualityHeadName'],
+      ['rp', 'reportPreparerName'],
+      ['hl', 'hotline'],
+      ['qp', 'qualityPhone'],
+    ];
+    let changed = false;
+    for (const [param, field] of fields) {
+      const value = params.get(param)?.trim();
+      if (value && value !== current[field]) {
+        (updated[field] as string) = value;
+        changed = true;
+      }
     }
-    const hn = params.get('hn');
-    if (hn && hn.trim() && hn.trim() !== current.name) {
-      updated.name = hn.trim();
-      hasChanges = true;
-    }
-    const prov = params.get('prov');
-    if (prov && prov.trim() && prov.trim() !== current.province) {
-      updated.province = prov.trim();
-      hasChanges = true;
-    }
-    const gov = params.get('gov');
-    if (gov && gov.trim() && gov.trim() !== current.governingBody) {
-      updated.governingBody = gov.trim();
-      hasChanges = true;
-    }
-    const qu = params.get('qu');
-    if (qu && qu.trim() && qu.trim() !== current.qualityUnitName) {
-      updated.qualityUnitName = qu.trim();
-      hasChanges = true;
-    }
-    const qh = params.get('qh');
-    if (qh && qh.trim() && qh.trim() !== current.qualityHeadName) {
-      updated.qualityHeadName = qh.trim();
-      hasChanges = true;
-    }
-    const rp = params.get('rp');
-    if (rp && rp.trim() && rp.trim() !== current.reportPreparerName) {
-      updated.reportPreparerName = rp.trim();
-      hasChanges = true;
-    }
-    const hl = params.get('hl');
-    if (hl && hl.trim() && hl.trim() !== current.hotline) {
-      updated.hotline = hl.trim();
-      hasChanges = true;
-    }
-    const qp = params.get('qp');
-    if (qp && qp.trim() && qp.trim() !== current.qualityPhone) {
-      updated.qualityPhone = qp.trim();
-      hasChanges = true;
-    }
-
-    if (hasChanges) {
-      saveHospitalInfo(updated);
-    }
+    if (changed) saveHospitalInfo(updated);
     return updated;
   } catch {
     return current;
@@ -321,6 +274,7 @@ export const syncHospitalInfoFromUrlParams = (search: string): HospitalInfo => {
 };
 
 export const getStoredDepartments = (): HospitalDepartment[] => {
+  if (!isBrowser) return HOSPITAL_DEPARTMENTS;
   try {
     const raw = localStorage.getItem(DEPARTMENTS_KEY);
     if (!raw) {
@@ -328,116 +282,82 @@ export const getStoredDepartments = (): HospitalDepartment[] => {
       return HOSPITAL_DEPARTMENTS;
     }
     return JSON.parse(raw);
-  } catch (err) {
-    console.error('Lỗi đọc danh mục khoa phòng:', err);
+  } catch (error) {
+    console.error('Lỗi đọc danh mục khoa phòng:', error);
     return HOSPITAL_DEPARTMENTS;
   }
 };
 
-export const saveDepartments = (departments: HospitalDepartment[], skipServerPush = false): void => {
+export const saveDepartments = (
+  departments: HospitalDepartment[],
+  skipServerPush = false
+): void => {
   try {
-    localStorage.setItem(DEPARTMENTS_KEY, JSON.stringify(departments));
+    if (isBrowser) localStorage.setItem(DEPARTMENTS_KEY, JSON.stringify(departments));
     if (!skipServerPush) {
       notifyLocalListeners({ type: 'DEPARTMENTS_UPDATED', timestamp: new Date().toISOString() });
-      pushStateToServer({ departments });
+      void pushStateToServer({ departments });
     }
-  } catch (err) {
-    console.error('Lỗi lưu danh mục khoa phòng:', err);
-  }
-};
-
-/**
- * Khi đổi tên một khoa phòng, tự động đồng bộ tên khoa mới trong các hồ sơ sự cố đã có
- */
-export const renameDepartmentInIncidents = (oldName: string, newName: string): void => {
-  if (!oldName || !newName || oldName === newName) return;
-  const all = getStoredIncidents();
-  let changed = false;
-  const updated = all.map((inc) => {
-    const next = { ...inc };
-    if (next.department === oldName) {
-      next.department = newName;
-      changed = true;
-    }
-    if (next.assignedDepartment === oldName) {
-      next.assignedDepartment = newName;
-      changed = true;
-    }
-    if (next.reporterDepartment === oldName) {
-      next.reporterDepartment = newName;
-      changed = true;
-    }
-    return next;
-  });
-  if (changed) {
-    saveIncidents(updated);
+  } catch (error) {
+    console.error('Lỗi lưu danh mục khoa phòng:', error);
   }
 };
 
 export const getStoredIncidents = (): IncidentReport[] => {
+  if (!isBrowser) return [];
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) {
-      const sorted = sortIncidentsNewestFirst(INITIAL_INCIDENTS);
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(sorted));
-      return sorted;
-    }
+    if (!raw) return [];
     const parsed: IncidentReport[] = JSON.parse(raw);
-    const cleaned = parsed.filter((inc) => inc && !LEGACY_DEMO_INCIDENT_IDS.has(inc.id));
-    return sortIncidentsNewestFirst(cleaned);
-  } catch (err) {
-    console.error('Lỗi đọc cơ sở dữ liệu sự cố:', err);
-    return sortIncidentsNewestFirst(INITIAL_INCIDENTS);
+    return sortIncidentsNewestFirst(
+      parsed.filter((item) => item && item.id && !LEGACY_DEMO_INCIDENT_IDS.has(item.id))
+    );
+  } catch (error) {
+    console.error('Lỗi đọc cơ sở dữ liệu sự cố:', error);
+    return [];
   }
 };
 
 export const saveIncidents = (incidents: IncidentReport[], skipServerPush = false): void => {
   try {
-    const sorted = sortIncidentsNewestFirst(incidents);
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(sorted));
+    const sorted = sortIncidentsNewestFirst(
+      incidents.filter((item) => item && item.id && !LEGACY_DEMO_INCIDENT_IDS.has(item.id))
+    );
+    if (isBrowser) localStorage.setItem(STORAGE_KEY, JSON.stringify(sorted));
     if (!skipServerPush) {
       notifyLocalListeners({ type: 'INCIDENTS_UPDATED', timestamp: new Date().toISOString() });
-      pushStateToServer({ incidents: sorted });
+      // Lưu từng hồ sơ qua API riêng; không gửi incidents vào /api/state.
+      for (const item of sorted) pushIncidentInBackground(item);
     }
-  } catch (err) {
-    console.error('Lỗi lưu trữ cơ sở dữ liệu sự cố:', err);
+  } catch (error) {
+    console.error('Lỗi lưu trữ cơ sở dữ liệu sự cố:', error);
   }
 };
 
 export const getStoredNotifications = (): NotificationItem[] => {
+  if (!isBrowser) return [];
   try {
     const raw = localStorage.getItem(NOTIFICATIONS_KEY);
-    if (!raw) {
-      const initialNotes: NotificationItem[] = [
-        {
-          id: 'note-1791769810150-873',
-          incidentId: 'SCI-2026-0044',
-          title: 'Báo cáo sự cố mới (NC2)',
-          message: 'Khoa Nội - Nhi: trượt chân cầu thang',
-          severity: 'NC2',
-          createdAt: '2026-10-12T01:50:10.151Z',
-          read: false,
-          type: 'NEW_REPORT',
-        },
-      ];
-      localStorage.setItem(NOTIFICATIONS_KEY, JSON.stringify(initialNotes));
-      return initialNotes;
-    }
+    if (!raw) return [];
     const parsed: NotificationItem[] = JSON.parse(raw);
-    return parsed.filter((n) => n && !LEGACY_DEMO_INCIDENT_IDS.has(n.incidentId));
+    return parsed.filter((item) => item && !LEGACY_DEMO_INCIDENT_IDS.has(item.incidentId));
   } catch {
     return [];
   }
 };
 
-export const saveNotifications = (notifications: NotificationItem[], skipServerPush = false): void => {
+export const saveNotifications = (
+  notifications: NotificationItem[],
+  skipServerPush = false
+): void => {
   try {
-    localStorage.setItem(NOTIFICATIONS_KEY, JSON.stringify(notifications));
-    if (!skipServerPush) {
-      pushStateToServer({ notifications });
-    }
-  } catch (err) {
-    console.error('Lỗi lưu thông báo:', err);
+    const cleaned = notifications.filter(
+      (item) => item && item.id && !LEGACY_DEMO_INCIDENT_IDS.has(item.incidentId)
+    );
+    if (isBrowser) localStorage.setItem(NOTIFICATIONS_KEY, JSON.stringify(cleaned));
+    if (!skipServerPush) void pushStateToServer({ notifications: cleaned });
+  } catch (error) {
+    console.error('Lỗi lưu thông báo:', error);
   }
 };
 
@@ -457,58 +377,61 @@ export const addNotification = (
 };
 
 export const markNotificationAsRead = (id: string): void => {
-  const all = getStoredNotifications();
-  const updated = all.map((n) => (n.id === id ? { ...n, read: true } : n));
+  const updated = getStoredNotifications().map((item) =>
+    item.id === id ? { ...item, read: true } : item
+  );
   saveNotifications(updated);
 };
 
 export const markAllNotificationsAsRead = (): void => {
-  const all = getStoredNotifications();
-  const updated = all.map((n) => ({ ...n, read: true }));
-  saveNotifications(updated);
+  saveNotifications(getStoredNotifications().map((item) => ({ ...item, read: true })));
 };
 
 export const getGoogleFormConfig = (): StorageGoogleFormConfig => {
+  if (!isBrowser) return getDefaultFormConfig();
   try {
     const raw = localStorage.getItem(GOOGLE_FORM_CONFIG_KEY);
     if (!raw) {
-      const defaultCfg: StorageGoogleFormConfig = {
-        formId: '1FAIpQLSeDUZJEuDw6oQeqxkHe5Yz34_P1pv4oef21u59rtKmkSwppXA',
-        formUrl:
-          'https://docs.google.com/forms/d/e/1FAIpQLSeDUZJEuDw6oQeqxkHe5Yz34_P1pv4oef21u59rtKmkSwppXA/viewform?usp=header',
-        syncCount: 2,
-        lastSyncedAt: '2026-09-30T10:15:00.000Z',
-        autoSyncEnabled: true,
-      };
-      localStorage.setItem(GOOGLE_FORM_CONFIG_KEY, JSON.stringify(defaultCfg));
-      return defaultCfg;
+      const defaults = getDefaultFormConfig();
+      localStorage.setItem(GOOGLE_FORM_CONFIG_KEY, JSON.stringify(defaults));
+      return defaults;
     }
-    return { autoSyncEnabled: true, ...JSON.parse(raw) };
+    return { ...getDefaultFormConfig(), ...JSON.parse(raw) };
   } catch {
-    return {
-      formId: '1FAIpQLSeDUZJEuDw6oQeqxkHe5Yz34_P1pv4oef21u59rtKmkSwppXA',
-      formUrl:
-        'https://docs.google.com/forms/d/e/1FAIpQLSeDUZJEuDw6oQeqxkHe5Yz34_P1pv4oef21u59rtKmkSwppXA/viewform?usp=header',
-      syncCount: 0,
-      autoSyncEnabled: true,
-    };
+    return getDefaultFormConfig();
   }
 };
 
-export const saveGoogleFormConfig = (cfg: StorageGoogleFormConfig, skipServerPush = false): void => {
+export const saveGoogleFormConfig = (
+  config: StorageGoogleFormConfig,
+  skipServerPush = false
+): void => {
   try {
-    localStorage.setItem(GOOGLE_FORM_CONFIG_KEY, JSON.stringify(cfg));
+    if (isBrowser) localStorage.setItem(GOOGLE_FORM_CONFIG_KEY, JSON.stringify(config));
     if (!skipServerPush) {
-      pushStateToServer({ formConfig: cfg });
+      const { autoSyncEnabled, ...serverConfig } = config;
+      void pushStateToServer({
+        formConfig: { ...serverConfig, autoSyncEnabled },
+      });
     }
-  } catch (err) {
-    console.error('Lỗi lưu cấu hình Google Form:', err);
+  } catch (error) {
+    console.error('Lỗi lưu cấu hình Google Form:', error);
   }
 };
 
-/**
- * Tạo mới sự cố với mã số không trùng lặp và đẩy tức thì lên Server + các màn hình đang mở
- */
+export const renameDepartmentInIncidents = (oldName: string, newName: string): void => {
+  if (!oldName || !newName || oldName === newName) return;
+  const updated = getStoredIncidents().map((incident) => ({
+    ...incident,
+    department: incident.department === oldName ? newName : incident.department,
+    assignedDepartment:
+      incident.assignedDepartment === oldName ? newName : incident.assignedDepartment,
+    reporterDepartment:
+      incident.reporterDepartment === oldName ? newName : incident.reporterDepartment,
+  }));
+  saveIncidents(updated);
+};
+
 export const createIncident = async (
   payload: Omit<IncidentReport, 'id' | 'trackingCode' | 'createdAt' | 'updatedAt' | 'timeline'>,
   actorName: string,
@@ -516,25 +439,19 @@ export const createIncident = async (
 ): Promise<IncidentReport> => {
   const all = getStoredIncidents();
   const year = new Date().getFullYear();
+  let maxNumber = 0;
 
-  // Tìm số thứ tự lớn nhất hiện có để sinh mã mới luôn tăng dần (vd: SCI-2026-0044)
-  let maxNumber = 43;
-  for (const inc of all) {
-    const match = inc.id.match(/SCI-\d{4}-(\d+)/);
-    if (match) {
-      const num = parseInt(match[1], 10);
-      if (!isNaN(num) && num > maxNumber) {
-        maxNumber = num;
-      }
-    }
+  for (const item of all) {
+    const match = item.id.match(/SCI-\d{4}-(\d+)/);
+    if (match) maxNumber = Math.max(maxNumber, Number.parseInt(match[1], 10) || 0);
   }
+
+  // Mã có thêm hậu tố ngẫu nhiên nếu hai thiết bị tạo cùng số thứ tự.
   const nextNumber = maxNumber + 1;
-  const idNumber = String(nextNumber).padStart(4, '0');
-  let id = `SCI-${year}-${idNumber}`;
-  if (all.some((i) => i.id === id)) {
-    id = `SCI-${year}-${idNumber}-${Math.floor(10 + Math.random() * 89)}`;
-  }
-
+  const baseId = `SCI-${year}-${String(nextNumber).padStart(4, '0')}`;
+  const id = all.some((item) => item.id === baseId)
+    ? `${baseId}-${Math.floor(10 + Math.random() * 90)}`
+    : baseId;
   const trackingCode = `TK-${Math.floor(1000 + Math.random() * 9000)}`;
   const now = new Date().toISOString();
 
@@ -551,7 +468,7 @@ export const createIncident = async (
         actor: actorName || 'Hệ thống',
         role: actorRoleTitle,
         action: 'Khởi tạo phiếu báo cáo sự cố y khoa',
-        comment: `Đã tiếp nhận báo cáo vào hệ thống cơ sở dữ liệu tập trung (${payload.source})`,
+        comment: `Đã tiếp nhận báo cáo (${payload.source})`,
       },
     ],
     auditLog: [
@@ -561,49 +478,67 @@ export const createIncident = async (
         actor: actorName || 'Hệ thống',
         role: actorRoleTitle,
         action: 'Khởi tạo hồ sơ báo cáo',
-        details: `Tạo mới phiếu báo cáo sự cố mức độ ${payload.severity} tại ${payload.department}`,
+        details: `Tạo mới phiếu báo cáo mức độ ${payload.severity} tại ${payload.department}`,
       },
     ],
   };
 
-  // Lưu mã vừa gửi trên thiết bị này để luôn hiển thị tức thì cho cả Người bệnh & Khoa phòng
-  addMySubmittedIncidentId(id);
-
-  // Lưu local trước (0ms)
-  const updatedIncidents = sortIncidentsNewestFirst([newIncident, ...all]);
-  saveIncidents(updatedIncidents, true);
-
-  // Tạo thông báo tức thì (NC3 là Sự cố nghiêm trọng / Báo động đỏ cần báo cáo khẩn trong 01 giờ)
-  const isHighSeverity = payload.severity === 'NC3';
-  const newNote = addNotification(
-    {
-      incidentId: id,
-      title: isHighSeverity
+  const newNotification = {
+    incidentId: id,
+    title:
+      payload.severity === 'NC3'
         ? `BÁO ĐỘNG ĐỎ SỰ CỐ ${payload.severity} MỚI! (Hạn 01h)`
         : `Báo cáo sự cố mới (${payload.severity})`,
-      message: `${payload.department}: ${payload.title}`,
-      severity: payload.severity,
-      type: isHighSeverity ? 'SENTINEL_ALERT' : 'NEW_REPORT',
-    },
-    true
-  );
+    message: `${payload.department}: ${payload.title}`,
+    severity: payload.severity,
+    type: payload.severity === 'NC3' ? 'SENTINEL_ALERT' as const : 'NEW_REPORT' as const,
+  };
+  const notification: NotificationItem = {
+    ...newNotification,
+    id: `note-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+    createdAt: now,
+    read: false,
+  };
 
-  // Đẩy tức thì sang các tab khác và Server trung tâm
+  // Chỉ báo thành công và ghi vào bộ nhớ đệm sau khi Firestore xác nhận.
+  await pushIncidentToServer(newIncident, notification);
+
+  addMySubmittedIncidentId(id);
+  saveIncidents([newIncident, ...all], true);
   notifyLocalListeners({
     type: 'INCIDENT_CREATED',
-    incidentId: newIncident.id,
+    incidentId: id,
     incidentTitle: newIncident.title,
     department: newIncident.department,
     timestamp: now,
   });
-  await pushIncidentToServer(newIncident, newNote);
-
+  saveNotifications([notification, ...getStoredNotifications().filter((item) => item.id !== notification.id)], true);
   return newIncident;
 };
 
-/**
- * Cập nhật tiến độ / trạng thái sự cố
- */
+const persistUpdatedIncident = (
+  updated: IncidentReport,
+  notification?: NotificationItem
+): void => {
+  const all = getStoredIncidents();
+  const index = all.findIndex((item) => item.id === updated.id);
+  if (index >= 0) all[index] = updated;
+  else all.unshift(updated);
+  saveIncidents(all, true);
+  if (notification) {
+    const notes = getStoredNotifications().filter((item) => item.id !== notification.id);
+    saveNotifications([notification, ...notes], true);
+  }
+  notifyLocalListeners({
+    type: 'INCIDENT_UPDATED',
+    incidentId: updated.id,
+    incidentTitle: updated.title,
+    department: updated.department,
+    timestamp: new Date().toISOString(),
+  });
+  pushIncidentInBackground(updated, notification);
+};
+
 export const updateIncidentStatus = (
   id: string,
   newStatus: IncidentStatus,
@@ -613,12 +548,9 @@ export const updateIncidentStatus = (
   additionalData?: Partial<IncidentReport>
 ): IncidentReport | null => {
   const all = getStoredIncidents();
-  const index = all.findIndex((i) => i.id === id);
-  if (index === -1) return null;
-
-  const current = all[index];
+  const current = all.find((item) => item.id === id);
+  if (!current) return null;
   const now = new Date().toISOString();
-
   const auditEntry: AuditLogEntry = {
     id: `aud-${Date.now()}`,
     timestamp: now,
@@ -629,7 +561,6 @@ export const updateIncidentStatus = (
     previousValue: current.status,
     newValue: newStatus,
   };
-
   const updated: IncidentReport = {
     ...current,
     ...additionalData,
@@ -648,11 +579,7 @@ export const updateIncidentStatus = (
     ],
     auditLog: [...(current.auditLog || []), auditEntry],
   };
-
-  all[index] = updated;
-  saveIncidents(all, true);
-
-  const newNote = addNotification(
+  const notification = addNotification(
     {
       incidentId: id,
       title: `Cập nhật tiến độ: ${updated.id}`,
@@ -662,23 +589,10 @@ export const updateIncidentStatus = (
     },
     true
   );
-
-  notifyLocalListeners({
-    type: 'INCIDENT_UPDATED',
-    incidentId: updated.id,
-    incidentTitle: updated.title,
-    department: updated.department,
-    timestamp: now,
-  });
-  pushIncidentToServer(updated, newNote);
-
+  persistUpdatedIncident(updated, notification);
   return updated;
 };
 
-/**
- * Hủy phiếu báo cáo sự cố y khoa kèm lý do bắt buộc & lưu vết kiểm toán (Audit Trail)
- * Không xóa dữ liệu vật lý theo quy định quản lý chất lượng bệnh viện
- */
 export const cancelIncident = (
   id: string,
   reason: string,
@@ -686,14 +600,10 @@ export const cancelIncident = (
   actorRoleTitle: string,
   detailReason?: string
 ): IncidentReport | null => {
-  const all = getStoredIncidents();
-  const index = all.findIndex((i) => i.id === id);
-  if (index === -1) return null;
-
-  const current = all[index];
+  const current = getStoredIncidents().find((item) => item.id === id);
+  if (!current) return null;
   const now = new Date().toISOString();
   const fullReason = detailReason ? `${reason}: ${detailReason}` : reason;
-
   const auditEntry: AuditLogEntry = {
     id: `aud-${Date.now()}`,
     timestamp: now,
@@ -704,7 +614,6 @@ export const cancelIncident = (
     previousValue: current.status,
     newValue: 'CANCELLED',
   };
-
   const updated: IncidentReport = {
     ...current,
     status: 'CANCELLED',
@@ -725,11 +634,7 @@ export const cancelIncident = (
     ],
     auditLog: [...(current.auditLog || []), auditEntry],
   };
-
-  all[index] = updated;
-  saveIncidents(all, true);
-
-  const newNote = addNotification(
+  const notification = addNotification(
     {
       incidentId: id,
       title: `Hồ sơ đã bị hủy: ${updated.id}`,
@@ -739,36 +644,20 @@ export const cancelIncident = (
     },
     true
   );
-
-  notifyLocalListeners({
-    type: 'INCIDENT_UPDATED',
-    incidentId: updated.id,
-    incidentTitle: updated.title,
-    department: updated.department,
-    timestamp: now,
-  });
-  pushIncidentToServer(updated, newNote);
-
+  persistUpdatedIncident(updated, notification);
   return updated;
 };
 
-/**
- * Chỉnh sửa nội dung chi tiết phiếu báo cáo sự cố y khoa
- */
 export const updateIncidentDetails = (
   id: string,
   updates: Partial<IncidentReport>,
   actorName: string,
   actorRoleTitle: string
 ): IncidentReport | null => {
-  const all = getStoredIncidents();
-  const index = all.findIndex((i) => i.id === id);
-  if (index === -1) return null;
-
-  const current = all[index];
+  const current = getStoredIncidents().find((item) => item.id === id);
+  if (!current) return null;
   const now = new Date().toISOString();
   const newSeverity = updates.severity || current.severity;
-
   const auditEntry: AuditLogEntry = {
     id: `aud-${Date.now()}`,
     timestamp: now,
@@ -777,7 +666,6 @@ export const updateIncidentDetails = (
     action: 'Chỉnh sửa hồ sơ sự cố',
     details: `Cập nhật thông tin chi tiết (${updates.title || current.title})`,
   };
-
   const updated: IncidentReport = {
     ...current,
     ...updates,
@@ -786,11 +674,7 @@ export const updateIncidentDetails = (
     createdAt: current.createdAt,
     updatedAt: now,
     priority:
-      newSeverity === 'NC3'
-        ? 'URGENT'
-        : newSeverity === 'NC2'
-        ? 'HIGH'
-        : 'NORMAL',
+      newSeverity === 'NC3' ? 'URGENT' : newSeverity === 'NC2' ? 'HIGH' : 'NORMAL',
     timeline: [
       ...current.timeline,
       {
@@ -804,11 +688,7 @@ export const updateIncidentDetails = (
     ],
     auditLog: [...(current.auditLog || []), auditEntry],
   };
-
-  all[index] = updated;
-  saveIncidents(all, true);
-
-  const newNote = addNotification(
+  const notification = addNotification(
     {
       incidentId: id,
       title: `Đã chỉnh sửa hồ sơ: ${updated.id}`,
@@ -818,49 +698,39 @@ export const updateIncidentDetails = (
     },
     true
   );
-
-  notifyLocalListeners({
-    type: 'INCIDENT_UPDATED',
-    incidentId: updated.id,
-    incidentTitle: updated.title,
-    department: updated.department,
-    timestamp: now,
-  });
-  pushIncidentToServer(updated, newNote);
-
+  persistUpdatedIncident(updated, notification);
   return updated;
 };
 
-/**
- * Xóa vật lý phiếu sự cố y khoa (Chỉ dùng cho trường hợp ngoại lệ)
- */
 export const deleteIncident = (id: string): boolean => {
   const all = getStoredIncidents();
-  const filtered = all.filter((i) => i.id !== id);
-  if (filtered.length === all.length) return false;
-
-  saveIncidents(filtered, true);
-
-  const allNotes = getStoredNotifications();
-  const remainingNotes = allNotes.filter((n) => n.incidentId !== id);
-  saveNotifications(remainingNotes, true);
-
+  if (!all.some((item) => item.id === id)) return false;
+  saveIncidents(all.filter((item) => item.id !== id), true);
+  saveNotifications(
+    getStoredNotifications().filter((item) => item.incidentId !== id),
+    true
+  );
   notifyLocalListeners({
     type: 'INCIDENT_DELETED',
     incidentId: id,
     timestamp: new Date().toISOString(),
   });
 
-  fetch(`/api/incidents/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => {
-    // ignore offline error
-  });
-
+  void (async () => {
+    try {
+      const headers = await getTokenHeaders();
+      const response = await fetch(`/api/incidents/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        headers,
+      });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    } catch (error) {
+      console.error('Không thể xóa sự cố trên Firestore:', error);
+    }
+  })();
   return true;
 };
 
-/**
- * Cập nhật phân tích nguyên nhân gốc rễ (RCA) & Kế hoạch hành động (CAPA)
- */
 export const updateIncidentInvestigation = (
   id: string,
   rcaData: IncidentReport['rootCauseAnalysis'],
@@ -868,13 +738,9 @@ export const updateIncidentInvestigation = (
   actorName: string,
   actorRoleTitle: string
 ): IncidentReport | null => {
-  const all = getStoredIncidents();
-  const index = all.findIndex((i) => i.id === id);
-  if (index === -1) return null;
-
-  const current = all[index];
+  const current = getStoredIncidents().find((item) => item.id === id);
+  if (!current) return null;
   const now = new Date().toISOString();
-
   const updated: IncidentReport = {
     ...current,
     rootCauseAnalysis: rcaData,
@@ -888,18 +754,14 @@ export const updateIncidentInvestigation = (
         timestamp: now,
         actor: actorName,
         role: actorRoleTitle,
-        action: 'Cập nhật phân tích RCA & Kế hoạch khắc phục (CAPA)',
+        action: 'Cập nhật phân tích RCA & Kế hoạch hành động CAPA',
         comment: rcaData?.summary
           ? `Nguyên nhân cốt lõi: ${rcaData.summary}`
           : 'Đã phân tích các yếu tố con người, quy trình và môi trường.',
       },
     ],
   };
-
-  all[index] = updated;
-  saveIncidents(all, true);
-
-  const newNote = addNotification(
+  const notification = addNotification(
     {
       incidentId: id,
       title: `Đã hoàn tất phân tích RCA cho ${updated.id}`,
@@ -909,34 +771,18 @@ export const updateIncidentInvestigation = (
     },
     true
   );
-
-  notifyLocalListeners({
-    type: 'INCIDENT_UPDATED',
-    incidentId: updated.id,
-    incidentTitle: updated.title,
-    department: updated.department,
-    timestamp: now,
-  });
-  pushIncidentToServer(updated, newNote);
-
+  persistUpdatedIncident(updated, notification);
   return updated;
 };
 
-/**
- * Đánh giá phản hồi từ bệnh nhân / người nhà
- */
 export const submitPatientFeedback = (
   id: string,
   rating: number,
   comment: string
 ): IncidentReport | null => {
-  const all = getStoredIncidents();
-  const index = all.findIndex((i) => i.id === id);
-  if (index === -1) return null;
-
-  const current = all[index];
+  const current = getStoredIncidents().find((item) => item.id === id);
+  if (!current) return null;
   const now = new Date().toISOString();
-
   const updated: IncidentReport = {
     ...current,
     feedback: {
@@ -957,17 +803,10 @@ export const submitPatientFeedback = (
       },
     ],
   };
-
-  all[index] = updated;
-  saveIncidents(all, true);
-  pushIncidentToServer(updated);
+  persistUpdatedIncident(updated);
   return updated;
 };
 
-/**
- * Lọc sự cố theo vai trò truy cập an toàn (RBAC)
- * Luôn hiển thị các báo cáo mà chính thiết bị/phiên làm việc này vừa gửi để người dùng thấy ngay lập tức!
- */
 export const filterIncidentsByRole = (
   incidents: IncidentReport[],
   role: UserRole,
@@ -976,249 +815,178 @@ export const filterIncidentsByRole = (
 ): IncidentReport[] => {
   const mySubmittedIds = new Set(getMySubmittedIncidentIds());
 
-  if (role === 'MANAGER') {
-    return incidents;
-  }
+  if (role === 'MANAGER' || role === 'ADMIN') return incidents;
 
   if (role === 'STAFF') {
-    if (!userDepartment) return incidents;
+    if (!userDepartment) return incidents.filter((item) => mySubmittedIds.has(item.id));
     return incidents.filter(
-      (inc) =>
-        mySubmittedIds.has(inc.id) ||
-        inc.department === userDepartment ||
-        inc.assignedDepartment === userDepartment ||
-        inc.reporterDepartment === userDepartment ||
-        inc.severity === 'NC1' ||
-        inc.severity === 'NC2'
+      (item) =>
+        mySubmittedIds.has(item.id) ||
+        item.department === userDepartment ||
+        item.assignedDepartment === userDepartment ||
+        item.reporterDepartment === userDepartment
     );
   }
 
   if (role === 'PATIENT') {
-    if (patientTrackingCode && patientTrackingCode.trim()) {
+    if (patientTrackingCode?.trim()) {
       const query = patientTrackingCode.trim().toUpperCase();
       return incidents.filter(
-        (inc) => inc.trackingCode.toUpperCase() === query || inc.id.toUpperCase() === query
+        (item) =>
+          item.trackingCode.toUpperCase() === query || item.id.toUpperCase() === query
       );
     }
-    // Hiển thị các báo cáo vừa gửi trên thiết bị này hoặc các sự cố từ Cổng bệnh nhân để người dùng thấy ngay dữ liệu vừa nhập
     return incidents.filter(
-      (inc) => mySubmittedIds.has(inc.id) || inc.source === 'PATIENT_PORTAL'
+      (item) => mySubmittedIds.has(item.id) || item.source === 'PATIENT_PORTAL'
     );
   }
-
-  return incidents;
+  return [];
 };
 
-/**
- * Đồng bộ 2 chiều với Server Trung tâm (/api/state/merge) và lắng nghe SSE (/api/stream)
- */
 export const syncWithCentralServer = async (): Promise<boolean> => {
   try {
     const token = await getFirebaseIdToken();
+    if (!token) return false;
 
-if (!token) return false;
-
-const res = await fetch(`/api/state?_t=${Date.now()}`, {
-  cache: 'no-store',
-  headers: {
-    'Cache-Control': 'no-cache',
-    Pragma: 'no-cache',
-    Authorization: `Bearer ${token}`,
-  },
-});
-    
-
-    if (!res.ok) return false;
-    const serverState = await res.json();
-    applyServerStateToLocal(serverState);
-    return true;
-  } catch {
+    const response = await fetch(`/api/state?_t=${Date.now()}`, {
+      cache: 'no-store',
+      headers: {
+        'Cache-Control': 'no-cache',
+        Pragma: 'no-cache',
+        Authorization: `Bearer ${token}`,
+      },
+    });
+    if (!response.ok) return false;
+    const serverState = await response.json();
+    return applyServerStateToLocal(serverState);
+  } catch (error) {
+    console.error('Lỗi đồng bộ dữ liệu từ Firestore:', error);
     return false;
   }
 };
 
 const applyServerStateToLocal = (serverState: any): boolean => {
+  if (!serverState || !isBrowser) return false;
   let changed = false;
-  if (!serverState) return false;
 
-  if (serverState.hospitalInfo) {
-    const cur = localStorage.getItem(HOSPITAL_INFO_KEY);
-    const next = JSON.stringify(serverState.hospitalInfo);
-    if (cur !== next) {
-      localStorage.setItem(HOSPITAL_INFO_KEY, next);
+  const apply = (key: string, value: unknown) => {
+    if (value === undefined || value === null) return;
+    const next = JSON.stringify(value);
+    if (localStorage.getItem(key) !== next) {
+      localStorage.setItem(key, next);
       changed = true;
     }
+  };
+
+  if (serverState.hospitalInfo) apply(HOSPITAL_INFO_KEY, serverState.hospitalInfo);
+  if (Array.isArray(serverState.departments)) apply(DEPARTMENTS_KEY, serverState.departments);
+  if (Array.isArray(serverState.incidents)) {
+    apply(
+      STORAGE_KEY,
+      sortIncidentsNewestFirst(
+        serverState.incidents.filter(
+          (item: IncidentReport) => item && !LEGACY_DEMO_INCIDENT_IDS.has(item.id)
+        )
+      )
+    );
   }
-  if (serverState.departments && Array.isArray(serverState.departments)) {
-    const cur = localStorage.getItem(DEPARTMENTS_KEY);
-    const next = JSON.stringify(serverState.departments);
-    if (cur !== next) {
-      localStorage.setItem(DEPARTMENTS_KEY, next);
-      changed = true;
-    }
+  if (Array.isArray(serverState.notifications)) {
+    apply(
+      NOTIFICATIONS_KEY,
+      serverState.notifications.filter(
+        (item: NotificationItem) => item && !LEGACY_DEMO_INCIDENT_IDS.has(item.incidentId)
+      )
+    );
   }
-  if (serverState.incidents && Array.isArray(serverState.incidents)) {
-    const sorted = sortIncidentsNewestFirst(serverState.incidents);
-    const cur = localStorage.getItem(STORAGE_KEY);
-    const next = JSON.stringify(sorted);
-    if (cur !== next) {
-      localStorage.setItem(STORAGE_KEY, next);
-      changed = true;
-    }
-  }
-  if (serverState.notifications && Array.isArray(serverState.notifications)) {
-    const cur = localStorage.getItem(NOTIFICATIONS_KEY);
-    const next = JSON.stringify(serverState.notifications);
-    if (cur !== next) {
-      localStorage.setItem(NOTIFICATIONS_KEY, next);
-      changed = true;
-    }
-  }
-  if (serverState.formConfig) {
-    const cur = localStorage.getItem(GOOGLE_FORM_CONFIG_KEY);
-    const next = JSON.stringify(serverState.formConfig);
-    if (cur !== next) {
-      localStorage.setItem(GOOGLE_FORM_CONFIG_KEY, next);
-      changed = true;
-    }
-  }
-  if (serverState.qualityAssessment) {
-    const cur = localStorage.getItem(QUALITY_ASSESSMENT_KEY);
-    const next = JSON.stringify(serverState.qualityAssessment);
-    if (cur !== next) {
-      localStorage.setItem(QUALITY_ASSESSMENT_KEY, next);
-      changed = true;
-    }
-  }
+  if (serverState.formConfig) apply(GOOGLE_FORM_CONFIG_KEY, serverState.formConfig);
+  if (serverState.qualityAssessment) apply(QUALITY_ASSESSMENT_KEY, serverState.qualityAssessment);
   return changed;
 };
 
-/**
- * Đăng ký nhận cập nhật dữ liệu thời gian thực (SSE + BroadcastChannel + Storage + Polling dự phòng)
- */
 export const subscribeToRealtimeUpdates = (
   onDataUpdated: (event?: RealtimeSyncEvent) => void
 ): (() => void) => {
-  // 1. Đồng bộ gộp dữ liệu lần đầu khi mở ứng dụng
-  syncWithCentralServer().then((updated) => {
-    if (updated) onDataUpdated({ type: 'INITIAL_SYNC', timestamp: new Date().toISOString() });
-  });
+  let stopped = false;
+  const sync = async (eventType: string) => {
+    const updated = await syncWithCentralServer();
+    if (!stopped && updated) {
+      onDataUpdated({ type: eventType, timestamp: new Date().toISOString() });
+    }
+  };
 
-  // 2. Lắng nghe SSE (/api/stream) từ Server
-  let eventSource: EventSource | null = null;
-  try {
-    eventSource = new EventSource('/api/stream');
-    eventSource.onmessage = (evt) => {
-      try {
-        const data = JSON.parse(evt.data);
-        if (data?.state) {
-          const hasDiff = applyServerStateToLocal(data.state);
-          if (hasDiff || data.type === 'INCIDENT_CREATED' || data.type === 'INCIDENT_UPDATED') {
-            onDataUpdated({
-              type: data.type || 'SSE_UPDATE',
-              incidentId: data.incidentId,
-              incidentTitle: data.incidentTitle,
-              department: data.department,
-              timestamp: new Date().toISOString(),
-            });
-          }
-        }
-      } catch {
-        // ignore parse errors
-      }
-    };
-  } catch {
-    // fallback to polling if EventSource fails
-  }
+  void sync('INITIAL_SYNC');
 
-  // 3. Lắng nghe BroadcastChannel giữa các tab cùng trình duyệt
-  const handleBroadcast = (msg: MessageEvent<RealtimeSyncEvent>) => {
-    onDataUpdated(msg.data);
+  const handleBroadcast = (message: MessageEvent<RealtimeSyncEvent>) => {
+    onDataUpdated(message.data);
   };
   broadcastChannel?.addEventListener('message', handleBroadcast);
 
-  // 4. Lắng nghe Storage Event giữa các tab
-  const handleStorage = (e: StorageEvent) => {
+  const handleStorage = (event: StorageEvent) => {
     if (
-      e.key === STORAGE_KEY ||
-      e.key === HOSPITAL_INFO_KEY ||
-      e.key === DEPARTMENTS_KEY ||
-      e.key === NOTIFICATIONS_KEY
+      event.key === STORAGE_KEY ||
+      event.key === HOSPITAL_INFO_KEY ||
+      event.key === DEPARTMENTS_KEY ||
+      event.key === NOTIFICATIONS_KEY
     ) {
       onDataUpdated({ type: 'STORAGE_EVENT', timestamp: new Date().toISOString() });
     }
   };
-  window.addEventListener('storage', handleStorage);
+  if (typeof window !== 'undefined') window.addEventListener('storage', handleStorage);
 
-  // 5. Khi người dùng quay lại tab (visibilitychange / focus), đồng bộ ngay lập tức
-  const handleVisibility = () => {
-    if (document.visibilityState === 'visible') {
-      syncWithCentralServer().then((updated) => {
-        if (updated) onDataUpdated({ type: 'TAB_FOCUS_SYNC', timestamp: new Date().toISOString() });
-      });
+  const handleFocus = () => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+      void sync('TAB_FOCUS_SYNC');
     }
   };
-  document.addEventListener('visibilitychange', handleVisibility);
-  window.addEventListener('focus', handleVisibility);
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', handleFocus);
+  }
+  if (typeof window !== 'undefined') window.addEventListener('focus', handleFocus);
 
-
-// 6. Polling mỗi 4 giây, đồng bộ có xác thực Firebase
-  const pollTimer = setInterval(async () => {
-    try {
-      const updated = await syncWithCentralServer();
-      if (updated) {
-        onDataUpdated({
-          type: 'POLL_SYNC',
-          timestamp: new Date().toISOString(),
-        });
-      }
-    } catch {
-      // ignore
-    }
+  // Polling có Authorization header; không dùng EventSource không hỗ trợ header Bearer.
+  const pollTimer = setInterval(() => {
+    void sync('POLL_SYNC');
   }, 4000);
 
   return () => {
+    stopped = true;
     broadcastChannel?.removeEventListener('message', handleBroadcast);
-    window.removeEventListener('storage', handleStorage);
-    document.removeEventListener('visibilitychange', handleVisibility);
-    window.removeEventListener('focus', handleVisibility);
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('storage', handleStorage);
+      window.removeEventListener('focus', handleFocus);
+    }
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', handleFocus);
+    }
     clearInterval(pollTimer);
   };
 };
 
-/**
- * Xuất dữ liệu Backup JSON (Bao gồm Thông tin bệnh viện, Danh mục Khoa phòng, Sự cố & Thông báo)
- */
 export const exportDatabaseJSON = (): string => {
-  const incidents = getStoredIncidents();
-  const notifications = getStoredNotifications();
-  const formConfig = getGoogleFormConfig();
-  const hospitalInfo = getHospitalInfo();
-  const departments = getStoredDepartments();
-
-  const backup = {
-    exportedAt: new Date().toISOString(),
-    version: '2.0',
-    hospital: hospitalInfo.name,
-    hospitalInfo,
-    departments,
-    system: 'MedIncident - Hệ thống Báo cáo Sự cố Y khoa',
-    incidents,
-    notifications,
-    formConfig,
-  };
-  return JSON.stringify(backup, null, 2);
+  return JSON.stringify(
+    {
+      exportedAt: new Date().toISOString(),
+      version: '3.0',
+      hospital: getHospitalInfo().name,
+      hospitalInfo: getHospitalInfo(),
+      departments: getStoredDepartments(),
+      system: 'MedIncident - Hệ thống Báo cáo Sự cố Y khoa',
+      incidents: getStoredIncidents(),
+      notifications: getStoredNotifications(),
+      formConfig: getGoogleFormConfig(),
+      qualityAssessment: getStoredQualityAssessment(),
+    },
+    null,
+    2
+  );
 };
 
-/**
- * Nhập dữ liệu Backup JSON
- */
 export const importDatabaseJSON = (
   jsonString: string
 ): { success: boolean; count: number; error?: string } => {
   try {
     const data = JSON.parse(jsonString);
-    if (!data.incidents || !Array.isArray(data.incidents)) {
+    if (!Array.isArray(data.incidents)) {
       return {
         success: false,
         count: 0,
@@ -1226,40 +994,36 @@ export const importDatabaseJSON = (
       };
     }
     saveIncidents(data.incidents);
-    if (data.notifications && Array.isArray(data.notifications)) {
-      saveNotifications(data.notifications);
-    }
-    if (data.formConfig) {
-      saveGoogleFormConfig(data.formConfig);
-    }
-    if (data.hospitalInfo) {
-      saveHospitalInfo(data.hospitalInfo);
-    }
-    if (data.departments && Array.isArray(data.departments)) {
-      saveDepartments(data.departments);
-    }
+    if (Array.isArray(data.notifications)) saveNotifications(data.notifications);
+    if (data.formConfig) saveGoogleFormConfig(data.formConfig);
+    if (data.hospitalInfo) saveHospitalInfo(data.hospitalInfo);
+    if (Array.isArray(data.departments)) saveDepartments(data.departments);
+    if (data.qualityAssessment) saveQualityAssessment(data.qualityAssessment);
     return { success: true, count: data.incidents.length };
-  } catch (err: any) {
-    return { success: false, count: 0, error: err.message || 'Lỗi cú pháp JSON.' };
+  } catch (error) {
+    return {
+      success: false,
+      count: 0,
+      error: error instanceof Error ? error.message : 'Lỗi cú pháp JSON.',
+    };
   }
 };
 
 /**
- * Khôi phục dữ liệu mẫu bệnh viện
+ * Chỉ đặt lại bộ nhớ đệm cục bộ. Không xóa dữ liệu Firestore.
+ * Việc xóa dữ liệu trung tâm phải có quy trình riêng và xác nhận ADMIN.
  */
 export const resetToInitialHospitalData = (): void => {
+  if (!isBrowser) return;
   localStorage.removeItem(STORAGE_KEY);
   localStorage.removeItem(NOTIFICATIONS_KEY);
   localStorage.removeItem(GOOGLE_FORM_CONFIG_KEY);
   localStorage.removeItem(HOSPITAL_INFO_KEY);
   localStorage.removeItem(DEPARTMENTS_KEY);
   localStorage.removeItem(MY_SUBMITTED_IDS_KEY);
+  localStorage.removeItem(QUALITY_ASSESSMENT_KEY);
   getHospitalInfo();
   getStoredDepartments();
-  getStoredIncidents();
-  getStoredNotifications();
   getGoogleFormConfig();
-  fetch('/api/reset', { method: 'POST' }).catch(() => {
-    // ignore
-  });
+  getStoredQualityAssessment();
 };
