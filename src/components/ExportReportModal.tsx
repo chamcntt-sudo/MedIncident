@@ -62,10 +62,16 @@ export const ExportReportModal: React.FC<ExportReportModalProps> = ({
   const [includeVisualCharts, setIncludeVisualCharts] = useState<boolean>(true);
 
   // Filter incidents by department
-  const filteredIncidents =
-    selectedDept === 'ALL'
-      ? incidents
-      : incidents.filter((i) => i.department === selectedDept);
+  // Loại bỏ sự cố đã hủy khỏi báo cáo
+const activeIncidents = incidents.filter(
+  (i) => i.status !== 'CANCELLED'
+);
+
+// Lọc dữ liệu theo khoa/phòng
+const filteredIncidents =
+  selectedDept === 'ALL'
+    ? activeIncidents
+    : activeIncidents.filter((i) => i.department === selectedDept);
 
   const totalIncidents = filteredIncidents.length;
   const nc0Count = filteredIncidents.filter((i) => i.severity === 'NC0').length;
@@ -112,7 +118,7 @@ export const ExportReportModal: React.FC<ExportReportModalProps> = ({
     .map((d) => ({
       name: d.name,
       code: d.code,
-      count: incidents.filter((inc) => inc.department === d.name).length,
+      count: activeIncidents.filter((inc) => inc.department === d.name).length,
     }))
     .sort((a, b) => b.count - a.count);
   const maxDeptCount = Math.max(...deptStats.map((d) => d.count), 4);
